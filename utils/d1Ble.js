@@ -134,6 +134,7 @@ class D1Ble {
 		this.services = []
 		this.characteristics = []
 		this.receiveBuffer = []
+		this.lastSleepSegmentRequest = null
 	}
 
 	rejectWaiters(message) {
@@ -667,6 +668,12 @@ class D1Ble {
 
 	async requestSleepSegment(options) {
 		const command = this.buildReadSleepSegmentFrame(options)
+		this.lastSleepSegmentRequest = {
+			commandCode: command.commandCode,
+			recordIndex: command.recordIndex,
+			startIndex: command.startIndex,
+			count: command.count
+		}
 		await this.writeBytes(command.frame)
 		return {
 			...command,
@@ -679,6 +686,11 @@ class D1Ble {
 
 	async requestLegacySleepSegment(options) {
 		const command = this.buildLegacySleepSegmentFrame(options)
+		this.lastSleepSegmentRequest = {
+			commandCode: command.commandCode,
+			startIndex: command.startIndex,
+			count: command.count
+		}
 		await this.writeBytes(command.frame)
 		return {
 			...command,
@@ -762,11 +774,28 @@ class D1Ble {
 			const commandCode = this.receiveBuffer[4]
 			const expectedTotalLength = 2 + 2 + 1 + 1 + lengthField + 2
 			let totalLength = expectedTotalLength
+			const binaryRequestCount = this.lastSleepSegmentRequest?.count || 0
+			const binaryTotalLength = 2 + 2 + 1 + 1 + binaryRequestCount * 4 + 2
+			if ((commandCode === 0x07 || commandCode === 0x17) &&
+				lengthField === 0 &&
+				binaryRequestCount > 0 &&
+				this.receiveBuffer.length >= binaryTotalLength &&
+				this.receiveBuffer[binaryTotalLength - 2] === FRAME_TAIL[0] &&
+				this.receiveBuffer[binaryTotalLength - 1] === FRAME_TAIL[1]) {
+				totalLength = binaryTotalLength
+				this.log('二进制睡眠数据帧长度字段为 0，已按最近一次读取 Count 解析', {
+					commandHex: `0x${toHex(commandCode)}`,
+					lengthField,
+					count: binaryRequestCount,
+					actualPayloadLength: binaryRequestCount * 4,
+					actualTotalLength: binaryTotalLength
+				})
+			}
 			const expectedTailOk = this.receiveBuffer.length >= expectedTotalLength &&
 				this.receiveBuffer[expectedTotalLength - 2] === FRAME_TAIL[0] &&
 				this.receiveBuffer[expectedTotalLength - 1] === FRAME_TAIL[1]
 
-			if (!expectedTailOk) {
+			if (totalLength === expectedTotalLength && !expectedTailOk) {
 				const tailIndex = this.findFrameTailIndex(this.receiveBuffer, 6)
 				if (tailIndex < 0) return
 				const fallbackTotalLength = tailIndex + 2
