@@ -599,8 +599,9 @@ async function connectAndHandshake() {
 	autoConnecting.value = true
 	resetFlowStatus()
 	try {
+		const selectedDevice = devices.value.find(item => item.deviceId === selectedDeviceId.value) || selectedDeviceId.value
 		setFlowStatus('connect', 'running')
-		await d1Ble.connect(selectedDeviceId.value)
+		await d1Ble.connect(selectedDevice)
 		connected.value = true
 		syncPathFromBle()
 		setFlowStatus('connect', 'done')

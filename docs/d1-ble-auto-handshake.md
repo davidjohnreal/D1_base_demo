@@ -1,28 +1,10 @@
-# D1 BLE 自动接入流程代码说明
+# D1 BLE 自动接入与 Debug 代码说明
 
-本文档说明当前首页中“连接选中设备”按钮自动完成的前置流程。用户操作只需要：
+本文档说明当前首页中“连接选中设备”按钮的自动化流程，以及 BLE 单例的调试和恢复策略。
 
-```text
-开始扫描 -> 选择设备 -> 连接选中设备
-```
+## 1. 页面入口
 
-点击连接后，代码会自动执行：
-
-```text
-连接设备
-发现服务并选择串口
-启用 notify
-简单身份验证
-APP 身份验证
-同步 RTC
-获取设备状态
-```
-
-后续 `实时状态`、`记录列表`、`清除记录`、`读取数据段` 仍保留手动按钮。
-
-## 入口位置
-
-页面入口在：
+文件：
 
 ```text
 pages/index/index.vue
@@ -41,24 +23,27 @@ pages/index/index.vue
 </button>
 ```
 
-真正的自动流程函数：
+用户操作：
 
-```js
-async function connectAndHandshake() {
-  autoConnecting.value = true
-  resetFlowStatus()
-  try {
-    ...
-  } finally {
-    autoConnecting.value = false
-    syncPathFromBle()
-  }
-}
+```text
+开始扫描 -> 选择设备 -> 连接选中设备
 ```
 
-`autoConnecting` 用来避免流程执行中重复点击。
+之后自动执行：
 
-`autoFlowSteps` 用来显示每一步状态：
+```text
+连接设备
+发现服务并选择串口
+启用 notify
+简单身份验证
+APP 身份验证
+同步 RTC
+获取设备状态
+```
+
+## 2. 流程状态
+
+页面通过 `autoFlowSteps` 展示流程状态：
 
 ```js
 const autoFlowSteps = ref([
@@ -74,26 +59,118 @@ const autoFlowSteps = ref([
 
 状态含义：
 
-| status | 含义 |
-| --- | --- |
-| `pending` | 等待执行 |
-| `running` | 正在执行 |
-| `done` | 已完成 |
-| `error` | 失败 |
+| status | 页面文案 | 含义 |
+| --- | --- | --- |
+| `pending` | 待执行 | 还未执行 |
+| `running` | 进行中 | 当前步骤正在执行 |
+| `done` | 完成 | 当前步骤已成功 |
+| `error` | 失败 | 当前步骤失败 |
 
-## 1. 连接设备
+## 3. connectAndHandshake
 
-页面代码：
+核心函数：
 
 ```js
-setFlowStatus('connect', 'running')
-await d1Ble.connect(selectedDeviceId.value)
-connected.value = true
-syncPathFromBle()
-setFlowStatus('connect', 'done')
+async function connectAndHandshake() {
+  autoConnecting.value = true
+  resetFlowStatus()
+  try {
+    const selectedDevice = devices.value.find(item => item.deviceId === selectedDeviceId.value) || selectedDeviceId.value
+
+    setFlowStatus('connect', 'running')
+    await d1Ble.connect(selectedDevice)
+    connected.value = true
+    syncPathFromBle()
+    setFlowStatus('connect', 'done')
+
+    setFlowStatus('serial', 'running')
+    await d1Ble.autoSelectSerialPort()
+    syncPathFromBle()
+    setFlowStatus('serial', 'done')
+
+    setFlowStatus('notify', 'running')
+    await d1Ble.enableNotify()
+    setFlowStatus('notify', 'done')
+
+    setFlowStatus('simple', 'running')
+    await d1Ble.sendAndWait(0x01, () => d1Ble.verifyDevice(), { label: '简单身份验证' })
+    setFlowStatus('simple', 'done')
+
+    setFlowStatus('app', 'running')
+    await d1Ble.sendAndWait(0x02, () => d1Ble.verifyApp(), { label: 'APP 身份验证' })
+    setFlowStatus('app', 'done')
+
+    setFlowStatus('rtc', 'running')
+    await d1Ble.sendAndWait(0x15, () => d1Ble.syncRtc(), { label: 'RTC 时间同步' })
+    setFlowStatus('rtc', 'done')
+
+    setFlowStatus('state', 'running')
+    const stateFrame = await d1Ble.sendAndWait(0x03, () => d1Ble.requestDeviceState(), { label: '获取设备状态' })
+    latestReadable.value = stateFrame.readable
+    setFlowStatus('state', 'done')
+  } catch (error) {
+    const current = autoFlowSteps.value.find(item => item.status === 'running')
+    if (current) setFlowStatus(current.key, 'error')
+    throw error
+  } finally {
+    autoConnecting.value = false
+    syncPathFromBle()
+  }
+}
 ```
 
-单例实现：
+注意：连接时优先传完整设备对象，避免适配器重置后 `d1Ble.devices` 已清空，仅传 `deviceId` 找不到设备。
+
+## 4. BLE 单例入口
+
+文件：
+
+```text
+utils/d1Ble.js
+```
+
+单例维护：
+
+```text
+deviceId
+deviceName
+deviceUid
+serviceId
+writeCharacteristicId
+notifyCharacteristicId
+devices
+services
+characteristics
+receiveBuffer
+waiters
+lastSleepSegmentRequest
+```
+
+## 5. 监听注册
+
+初始化适配器时注册：
+
+```js
+this.bindDeviceFound()
+this.bindNotify()
+this.bindConnectionState()
+this.bindAdapterState()
+this.bindMtuChange()
+```
+
+监听包括：
+
+| 监听 | 用途 |
+| --- | --- |
+| `onBluetoothDeviceFound` | 扫描设备 |
+| `onBLECharacteristicValueChange` | 接收 notify 数据 |
+| `onBLEConnectionStateChange` | 感知连接断开 |
+| `onBluetoothAdapterStateChange` | 感知适配器状态 |
+| `onBLEMTUChange` | 记录 MTU 变化 |
+
+每个监听都会打印日志，方便真机调试。
+
+## 6. 连接与 MTU
 
 ```js
 async connect(device) {
@@ -108,456 +185,281 @@ async connect(device) {
   this.deviceName = target.name || target.localName || ''
   this.deviceUid = this.extractDeviceUid(this.deviceName)
 
-  await sleep(500)
+  await sleep(BLE_SETTLE_DELAY_MS)
   await this.requestMtu(512).catch(...)
 }
 ```
 
-做的事情：
+关键点：
 
-1. 找到用户选中的 BLE 设备。
-2. 停止扫描。
-3. 调 `uni.createBLEConnection` 建立连接。
-4. 从设备名中提取 `_` 后 9 位 UID。
-5. 尝试申请 `MTU=512`，方便后续较长数据包整帧传输。
+- 连接前停止扫描。
+- 设备 UID 从设备名 `_` 后 9 位提取。
+- 连接后等待 500ms。
+- 尝试申请 `MTU=512`，失败不阻断流程。
 
-## 2. 发现服务并选择串口
-
-页面代码：
+## 7. 服务和特征选择
 
 ```js
-setFlowStatus('serial', 'running')
-await d1Ble.autoSelectSerialPort()
-syncPathFromBle()
-setFlowStatus('serial', 'done')
-```
-
-单例实现：
-
-```js
-async autoSelectSerialPort() {
-  const services = this.services.length ? this.services : await this.discoverServices()
-  for (const service of services) {
-    await this.discoverCharacteristics(service.uuid)
-    if (this.writeCharacteristicId && this.notifyCharacteristicId) {
-      return {
-        serviceId: this.serviceId,
-        writeCharacteristicId: this.writeCharacteristicId,
-        notifyCharacteristicId: this.notifyCharacteristicId
-      }
-    }
-  }
-  throw new Error('未找到同时支持 write 与 notify/indicate 的服务')
+autoPickCharacteristics() {
+  const writable = this.characteristics.find(item => item.properties && (item.properties.write || item.properties.writeNoResponse))
+  const notify = this.characteristics.find(item => item.properties && (item.properties.notify || item.properties.indicate))
+  this.writeCharacteristicId = writable ? writable.uuid : this.writeCharacteristicId
+  this.notifyCharacteristicId = notify ? notify.uuid : this.notifyCharacteristicId
 }
 ```
 
-做的事情：
+当前策略是通用自动选择，不硬编码 UUID。
 
-1. 调 `uni.getBLEDeviceServices` 获取服务列表。
-2. 对每个服务调 `uni.getBLEDeviceCharacteristics`。
-3. 自动选择第一个支持 `write/writeNoResponse` 的特征作为写特征。
-4. 自动选择第一个支持 `notify/indicate` 的特征作为通知特征。
+## 8. sendAndWait
 
-当前硬件 demo 使用 Nordic UART：
-
-```text
-Service UUID: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
-Write  UUID: 6E400002-B5A3-F393-E0A9-E50E24DCCA9E
-Notify UUID: 6E400003-B5A3-F393-E0A9-E50E24DCCA9E
-```
-
-自动选择逻辑是通用的；如果后续确认 UUID 固定，可以再改成优先匹配这三个 UUID。
-
-## 3. 启用 notify
-
-页面代码：
-
-```js
-setFlowStatus('notify', 'running')
-await d1Ble.enableNotify()
-setFlowStatus('notify', 'done')
-```
-
-单例实现：
-
-```js
-async enableNotify() {
-  this.ensureBlePath(true)
-  await uniCall('notifyBLECharacteristicValueChange', {
-    state: true,
-    deviceId: this.deviceId,
-    serviceId: this.serviceId,
-    characteristicId: this.notifyCharacteristicId
-  })
-  await sleep(BLE_SETTLE_DELAY_MS)
-}
-```
-
-notify 必须先启用，后续设备反馈才会触发：
-
-```js
-uni.onBLECharacteristicValueChange(result => {
-  const bytes = Array.from(new Uint8Array(result.value || []))
-  this.pushIncoming(bytes)
-})
-```
-
-## 4. 简单身份验证
-
-页面代码：
-
-```js
-setFlowStatus('simple', 'running')
-await d1Ble.sendAndWait(0x01, () => d1Ble.verifyDevice(), {
-  label: '简单身份验证'
-})
-setFlowStatus('simple', 'done')
-```
-
-发送命令：
-
-```js
-async verifyDevice() {
-  return this.sendCommand(0x01)
-}
-```
-
-发送帧格式：
-
-```text
-55 5B
-Message_ID 两字节
-01
-00
-5D 55
-```
-
-等待反馈：
-
-```js
-sendAndWait(0x01, ...)
-```
-
-也就是等待设备返回 `Command_Code = 0x01`。
-
-成功反馈中应该包含：
-
-```text
-This is Tianyu sleepingMonitor...
-```
-
-## 5. APP 身份验证
-
-页面代码：
-
-```js
-setFlowStatus('app', 'running')
-await d1Ble.sendAndWait(0x02, () => d1Ble.verifyApp(), {
-  label: 'APP 身份验证'
-})
-setFlowStatus('app', 'done')
-```
-
-单例实现：
-
-```js
-async verifyApp() {
-  if (!this.deviceUid) {
-    throw new Error('设备名中没有解析到 9 字节 UID，例如 TYSM_123456789')
-  }
-  const plainText = `${APP_AUTH_PREFIX}${this.deviceUid}`
-  const encryptedText = this.encryptToHex(plainText, APP_AUTH_PASSWORD)
-  return this.sendCommand(0x02, encryptedText)
-}
-```
-
-认证常量：
-
-```js
-const APP_AUTH_UID_LENGTH = 9
-const APP_AUTH_PREFIX = '000'
-const APP_AUTH_PASSWORD = 'Ha909096'
-```
-
-认证算法对齐安卓 demo：
-
-```text
-设备名：TYSM_123456789
-设备 UID：123456789
-认证明文：000123456789
-密钥：Ha909096
-密文：SimpleEncrypt.encryptToHex(认证明文, 密钥)
-```
-
-发送帧总长度是 32 字节：
-
-```text
-2 字节帧头
-2 字节 Message_ID
-1 字节 Command_Code = 0x02
-1 字节 Payload_Length = 0x18
-24 字节 Payload ASCII HEX
-2 字节帧尾
-```
-
-等待反馈：
-
-```js
-sendAndWait(0x02, ...)
-```
-
-成功反馈：
-
-```text
-&AOK&
-```
-
-失败反馈：
-
-```text
-&NOK&
-```
-
-## 6. 同步 RTC
-
-页面代码：
-
-```js
-setFlowStatus('rtc', 'running')
-await d1Ble.sendAndWait(0x15, () => d1Ble.syncRtc(), {
-  label: 'RTC 时间同步'
-})
-setFlowStatus('rtc', 'done')
-```
-
-单例实现：
-
-```js
-async syncRtc(date = new Date()) {
-  const start = new Date(date)
-  start.setHours(0, 0, 0, 0)
-  const dayBase = Math.floor(start.getTime() / 1000).toString().padStart(10, '0')
-  const delta = Math.floor((date.getTime() - start.getTime()) / 1000).toString().padStart(5, '0')
-  return this.sendCommand(0x15, `${dayBase},${delta}`)
-}
-```
-
-Payload：
-
-```text
-当天零点 Unix 秒,当天已过秒数
-```
-
-例如：
-
-```text
-1780502400,34567
-```
-
-等待反馈：
-
-```js
-sendAndWait(0x15, ...)
-```
-
-成功反馈：
-
-```text
-&AOK&
-```
-
-## 7. 获取设备状态
-
-页面代码：
-
-```js
-setFlowStatus('state', 'running')
-const stateFrame = await d1Ble.sendAndWait(0x03, () => d1Ble.requestDeviceState(), {
-  label: '获取设备状态'
-})
-latestReadable.value = stateFrame.readable
-setFlowStatus('state', 'done')
-```
-
-单例实现：
-
-```js
-async requestDeviceState() {
-  return this.sendCommand(0x03)
-}
-```
-
-等待反馈：
-
-```js
-sendAndWait(0x03, ...)
-```
-
-成功后会更新页面的 `最近解析结果`。
-
-状态含义：
-
-| MSTA | 含义 |
-| --- | --- |
-| `DSYN` | 等待睡眠数据同步 |
-| `DCLR` | 睡眠数据清除中 |
-| `NWAT` | 工作等待状态 |
-| `PSAP` | 预采样状态 |
-| `RSAP` | 真采样状态 |
-| `HSAP` | 暂停采样状态 |
-
-## sendAndWait 的作用
-
-自动流程使用：
+自动握手每一步都使用：
 
 ```js
 async sendAndWait(commandCode, sender, options = {}) {
-  const waitPromise = this.waitForFrame(
-    frame => frame.commandCode === commandCode,
-    timeout,
-    label
-  )
+  const label = options.label || commandName(commandCode)
+  const timeout = options.timeout || 5000
+  const waitPromise = this.waitForFrame(frame => frame.commandCode === commandCode, timeout, label)
   const tx = await sender()
   this.log(`自动流程已发送：${label}`, tx)
-  return waitPromise
+  const frame = await waitPromise
+  await sleep(options.settleDelay ?? BLE_SETTLE_DELAY_MS)
+  return frame
 }
 ```
 
-它做两件事：
+顺序很重要：
 
-1. 先注册一个等待器，等待指定 `Command_Code` 的 RX 反馈。
-2. 再发送对应命令。
+1. 先注册等待器。
+2. 再发送命令。
+3. 等待对应 `Command_Code` 的反馈。
+4. 收到反馈后再等 500ms，给设备状态机留出切换时间。
 
-这样可以避免“命令发出去了，但设备没回也继续执行下一步”的问题。
+## 9. 写入队列与异常恢复
 
-调试阶段每个关键 BLE 操作之间会留出稳定等待：
+写入使用队列串行化：
+
+```js
+this.writeQueue = operation.catch(() => {})
+```
+
+每次写入后等待：
+
+```js
+await sleep(BLE_WRITE_GAP_MS)
+```
+
+当前等待常量：
 
 ```js
 const BLE_SETTLE_DELAY_MS = 500
 const BLE_WRITE_GAP_MS = 500
+const BLE_ADAPTER_RESET_DELAY_MS = 800
 ```
 
-当前用法：
-
-| 等待点 | 时长 | 目的 |
-| --- | --- | --- |
-| 建立连接后 | 500ms | 等待系统 GATT 状态稳定，再申请 MTU |
-| 启用 notify 后 | 500ms | 等待 CCCD 写入和设备端通知通道稳定 |
-| 每次 write 后 | 500ms | 避免连续写入过快导致设备端处理不过来 |
-| 每次自动命令收到反馈后 | 500ms | 给设备状态机留出切换时间，再进入下一步 |
-
-等待器由 `waitForFrame` 创建：
+如果写入遇到 BLE 运行态异常，会重置适配器：
 
 ```js
-waitForFrame(predicate, timeout = 5000, label = '协议反馈') {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      this.waiters = this.waiters.filter(item => item.resolve !== resolve)
-      reject(new Error(`${label} 等待反馈超时`))
-    }, timeout)
-    this.waiters.push({ predicate, resolve, reject, timer, label })
-  })
+property not support
+not connected
+connection
+10006
+10007
+10008
+```
+
+恢复逻辑：
+
+```js
+await this.resetAdapterRuntime('写入失败，已重置蓝牙适配器运行态')
+```
+
+这样可以避免清除记录或异常断开后，系统 BLE/GATT 缓存导致再次连接时卡在简单身份验证。
+
+## 10. 断开策略
+
+当前主动断开不是只关闭连接，而是重置整个蓝牙适配器运行态：
+
+```js
+async disconnect() {
+  await this.resetAdapterRuntime('已断开设备连接，并重置蓝牙适配器')
 }
 ```
 
-收到设备反馈后，在 `consumeFrames()` 中解析协议帧：
+`resetAdapterRuntime` 做的事：
+
+```text
+停止扫描
+关闭 BLE 连接
+关闭 BluetoothAdapter
+清空运行态
+等待 800ms
+```
+
+运行态清空包括：
+
+```text
+adapterOpened
+scanning
+deviceId
+deviceName
+deviceUid
+serviceId
+writeCharacteristicId
+notifyCharacteristicId
+devices
+services
+characteristics
+receiveBuffer
+lastSleepSegmentRequest
+waiters
+```
+
+## 11. RX 解析与 Debug 日志
+
+notify 入口：
+
+```js
+uni.onBLECharacteristicValueChange(result => {
+  const bytes = Array.from(new Uint8Array(result.value || []))
+  this.log('触发监听：onBLECharacteristicValueChange', {
+    deviceId: result.deviceId,
+    serviceId: result.serviceId,
+    characteristicId: result.characteristicId,
+    byteLength: bytes.length,
+    hex: bytesToHex(bytes)
+  })
+  this.pushIncoming(bytes)
+})
+```
+
+解析成功后：
 
 ```js
 const frame = this.parseFrame(raw)
+this.log('RX 接收并解析协议帧', frame.readable)
+this.printRxDevLog(frame)
 this.resolveFrameWaiters(frame)
 this.emit('frame', frame)
 ```
 
-`resolveFrameWaiters(frame)` 会找到匹配的等待器并结束等待：
-
-```js
-if (waiter.predicate(frame)) {
-  clearTimeout(waiter.timer)
-  waiter.resolve(frame)
-}
-```
-
-## RX 控制台开发日志
-
-每次收到蓝牙端 notify 并成功解析成协议帧后，单例会调用：
-
-```js
-this.printRxDevLog(frame)
-```
-
-控制台会输出：
+控制台开发日志：
 
 ```text
 [D1 BLE RX] 0x06 睡眠记录列表 MID=8
 ```
 
-其中包含四块数据：
+包含：
+
+| 字段 | 用途 |
+| --- | --- |
+| `raw` | 原始 hex、bytes、byteLength |
+| `structure` | 帧头、消息号、命令、长度、Payload、帧尾 |
+| `readableJson` | 页面可读展示数据 |
+| `parsedData` | 结构化业务数据，例如 records、samples |
+
+## 12. 睡眠记录列表后的自动读取
+
+页面收到 `0x06` 后：
 
 ```js
-{
-  raw: {
-    hex: '55 5B ... 5D 55',
-    bytes: [85, 91, ...],
-    byteLength: 38
-  },
-  structure: {
-    head: '55 5B',
-    messageId: 8,
-    commandCode: 6,
-    commandHex: '0x06',
-    commandName: '睡眠记录列表',
-    lengthField: 38,
-    payloadLength: 30,
-    payloadHex: '26 53 ...',
-    payloadText: '&STA=EXIST,0=00087_1780450123&',
-    tail: '5D 55'
-  },
-  readableJson: {
-    title: '睡眠记录列表反馈',
-    result: '存在 1 条记录',
-    records: [...]
-  },
-  parsedData: {
-    payload: { STA: 'EXIST', 0: '00087_1780450123' },
-    records: [...],
-    samples: []
+if (frame.commandCode === 0x06) {
+  recordItems.value = frame.records || []
+  autoReadStartedForList.value = false
+  if (sleepReadMode.value === 'auto' && recordItems.value.length) {
+    autoStartSleepRead()
   }
 }
 ```
 
-字段含义：
+自动读取函数：
 
-| 字段 | 用途 |
-| --- | --- |
-| `raw` | 原始蓝牙数据，适合发给硬件对照 |
-| `structure` | 按协议拆开的帧头、消息号、命令、长度、Payload、帧尾 |
-| `readableJson` | 页面可读展示使用的数据 |
-| `parsedData` | 进一步结构化后的业务数据，比如记录列表、睡眠样本 |
-
-## 后续手动保留的原因
-
-目前 `0x17` 读取睡眠数据段仍需和硬件确认，所以这些按钮保留手动：
-
-```text
-实时状态 0x13
-记录列表 0x06
-清除记录 0x08
-读取睡眠数据段 0x17
+```js
+async function autoReadAllSleepRecords() {
+  const records = [...recordItems.value].sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
+  for (let recordCursor = 0; recordCursor < records.length; recordCursor += 1) {
+    const record = records[recordCursor]
+    const sampleCount = Number(record.sampleCount) || 0
+    for (let start = 0; start < sampleCount; start += 32) {
+      const count = Math.min(32, sampleCount - start)
+      const result = await d1Ble.requestSleepSegmentAndWait({
+        recordIndex: record.record,
+        startIndex: start,
+        count
+      })
+      const validSamples = normalizeRecordSamples(record, start, result.frame.samples)
+      sleepSamples.value.push(...enrichRecordSamples(record, validSamples))
+      rebuildSleepDateGroups()
+    }
+  }
+}
 ```
 
-等 `0x17` 的响应格式和触发条件确认后，再把记录列表和分段读取继续自动化。
+## 13. 睡眠样本过滤和分组
 
-## 断开后的状态复位
+越界过滤：
 
-设备可能由三种方式断开：
-
-```text
-用户点击断开
-用户关闭蓝牙适配器
-系统触发 onBLEConnectionStateChange connected=false
+```js
+function normalizeRecordSamples(record, start, samples) {
+  const sampleCount = Number(record?.sampleCount) || 0
+  return (samples || [])
+    .map(sample => ({
+      ...sample,
+      absoluteIndex: start + sample.index
+    }))
+    .filter(sample => sample.absoluteIndex < sampleCount)
+}
 ```
 
-页面统一调用：
+绝对时间转换：
+
+```js
+timestamp = record.timestamp + sample.absoluteIndex
+dateText = YYYY-MM-DD
+hourText = HH
+timeText = HH:mm:ss
+```
+
+最终页面展示结构：
+
+```js
+[
+  {
+    date: 'YYYY-MM-DD',
+    hours: [
+      {
+        hour: 'HH',
+        samples: [...]
+      }
+    ]
+  }
+]
+```
+
+排序规则：
+
+- 日期按最新在上。
+- 小时按从晚到早。
+- 同一小时内样本按时间从早到晚。
+
+## 14. 手动读取保留能力
+
+手动 tab 仍保留：
+
+```text
+Record
+Start
+Count
+读取数据段
+旧版0x07读取
+上一段
+下一段
+```
+
+手动读取也会使用同一套越界过滤。样本列表展示全部有效样本，奇数行使用浅灰背景。
+
+## 15. 页面状态复位
+
+页面断开时调用：
 
 ```js
 resetConnectionState(reason)
@@ -567,37 +469,15 @@ resetConnectionState(reason)
 
 ```text
 连接状态
-自动接入流程状态
+自动接入状态
+服务/特征 UUID
 设备名和 UID
-服务 UUID
-Write/Notify 特征 UUID
-服务/特征列表
 最近解析结果
 记录列表
 睡眠样本
-读取参数
-等待数据段返回状态
+自动读取进度
+手动读取参数
 ```
 
-单例内部统一调用：
+这样断开后页面不会保留旧设备、旧记录或旧样本。
 
-```js
-resetConnectionRuntime()
-```
-
-会清空：
-
-```text
-deviceId
-deviceName
-deviceUid
-serviceId
-writeCharacteristicId
-notifyCharacteristicId
-services
-characteristics
-receiveBuffer
-waiters
-```
-
-其中 `waiters` 是自动流程里等待设备反馈的 Promise 队列。断开时会统一 reject，避免设备已断开但流程仍在等待反馈。

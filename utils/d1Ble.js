@@ -3,6 +3,7 @@ const FRAME_TAIL = [0x5d, 0x55] // ]U
 const DEFAULT_WRITE_CHUNK_SIZE = 128
 const BLE_SETTLE_DELAY_MS = 500
 const BLE_WRITE_GAP_MS = 500
+const BLE_ADAPTER_RESET_DELAY_MS = 800
 const APP_AUTH_UID_LENGTH = 9
 const APP_AUTH_PREFIX = '000'
 const APP_AUTH_PASSWORD = 'Ha909096'
@@ -47,6 +48,18 @@ function bytesToArrayBuffer(bytes) {
 
 function normalizeUuid(uuid) {
 	return String(uuid || '').toUpperCase()
+}
+
+function isBleRuntimeError(error) {
+	const message = String(error?.errMsg || error?.message || error || '')
+	return [
+		'property not support',
+		'not connected',
+		'connection',
+		'10006',
+		'10007',
+		'10008'
+	].some(keyword => message.includes(keyword))
 }
 
 function commandName(commandCode) {
@@ -193,13 +206,7 @@ class D1Ble {
 	}
 
 	async closeAdapter() {
-		await this.stopDiscovery().catch(() => {})
-		if (this.deviceId) {
-			await this.disconnect().catch(() => {})
-		}
-		await uniCall('closeBluetoothAdapter').catch(() => {})
-		this.resetRuntime()
-		this.log('蓝牙适配器已关闭')
+		await this.resetAdapterRuntime('蓝牙适配器已关闭')
 	}
 
 	bindDeviceFound() {
@@ -326,10 +333,19 @@ class D1Ble {
 	}
 
 	async disconnect() {
-		if (!this.deviceId) return
-		await uniCall('closeBLEConnection', { deviceId: this.deviceId })
-		this.log('已断开设备连接')
-		this.resetConnectionRuntime()
+		await this.resetAdapterRuntime('已断开设备连接，并重置蓝牙适配器')
+	}
+
+	async resetAdapterRuntime(reason = '蓝牙适配器运行态已重置') {
+		const deviceId = this.deviceId
+		await this.stopDiscovery().catch(() => {})
+		if (deviceId) {
+			await uniCall('closeBLEConnection', { deviceId }).catch(() => {})
+		}
+		await uniCall('closeBluetoothAdapter').catch(() => {})
+		this.resetRuntime()
+		this.log(reason)
+		await sleep(BLE_ADAPTER_RESET_DELAY_MS)
 	}
 
 	resetConnectionRuntime() {
@@ -506,19 +522,28 @@ class D1Ble {
 		for (let index = 0; index < bytes.length; index += this.writeChunkSize) {
 			chunks.push(bytes.slice(index, index + this.writeChunkSize))
 		}
-		this.writeQueue = this.writeQueue.then(async () => {
+		const operation = this.writeQueue.catch(() => {}).then(async () => {
 			for (const chunk of chunks) {
-				await uniCall('writeBLECharacteristicValue', {
-					deviceId: this.deviceId,
-					serviceId: this.serviceId,
-					characteristicId: this.writeCharacteristicId,
-					value: bytesToArrayBuffer(chunk)
-				})
+				try {
+					await uniCall('writeBLECharacteristicValue', {
+						deviceId: this.deviceId,
+						serviceId: this.serviceId,
+						characteristicId: this.writeCharacteristicId,
+						value: bytesToArrayBuffer(chunk)
+					})
+				} catch (error) {
+					this.log('写入 BLE 特征失败', error.errMsg || error.message || error)
+					if (isBleRuntimeError(error)) {
+						await this.resetAdapterRuntime('写入失败，已重置蓝牙适配器运行态')
+					}
+					throw error
+				}
 				this.log('已写入数据', bytesToHex(chunk))
 				await sleep(BLE_WRITE_GAP_MS)
 			}
 		})
-		return this.writeQueue
+		this.writeQueue = operation.catch(() => {})
+		return operation
 	}
 
 	async sendCommand(commandCode, payload = '', options = {}) {
