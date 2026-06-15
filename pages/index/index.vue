@@ -85,6 +85,10 @@
 
 		<view class="section">
 			<view class="section-title">4. 睡眠数据分段读取</view>
+			<view class="tabs">
+				<view class="tab" :class="{ active: sleepReadMode === 'auto' }" @click="sleepReadMode = 'auto'">自动读取</view>
+				<view class="tab" :class="{ active: sleepReadMode === 'manual' }" @click="sleepReadMode = 'manual'">手动读取</view>
+			</view>
 			<view class="hint-box" v-if="recordItems.length">
 				<text class="hint-title">可读取记录</text>
 				<view class="record-item" v-for="item in recordItems" :key="item.record" @click="fillRecordParams(item)">
@@ -94,6 +98,35 @@
 					<text>点击填入：Record={{ item.record }} Start=0 Count={{ item.recommendedCount }}</text>
 				</view>
 			</view>
+			<view v-if="sleepReadMode === 'auto'" class="auto-read-panel">
+				<view class="button-row">
+					<button size="mini" type="primary" :disabled="autoReadingSleep" @click="run('自动读取全部睡眠记录', autoReadAllSleepRecords)">开始自动读取</button>
+				</view>
+				<text class="param-help" v-if="autoReadingSleep">正在自动读取：Record {{ autoReadProgress.recordIndex }}，Start {{ autoReadProgress.startIndex }}，已完成 {{ autoReadProgress.finishedRecords }}/{{ autoReadProgress.totalRecords }} 条记录。</text>
+				<view class="sleep-tree" v-if="sleepDateGroups.length">
+					<view class="date-group" v-for="dateGroup in sleepDateGroups" :key="dateGroup.date">
+						<text class="date-title">{{ dateGroup.date }}</text>
+						<view class="hour-group" v-for="hourGroup in dateGroup.hours" :key="`${dateGroup.date}-${hourGroup.hour}`">
+							<text class="hour-title">{{ hourGroup.hour }}:00</text>
+							<view class="sample-row head">
+								<text>#</text>
+								<text>时间</text>
+								<text>体动</text>
+								<text>血氧</text>
+								<text>心率</text>
+							</view>
+							<view class="sample-row auto-row" :class="{ odd: index % 2 === 1 }" v-for="(sample, index) in hourGroup.samples" :key="sample.key">
+								<text>{{ sample.absoluteIndex }}</text>
+								<text>{{ sample.timeText }}</text>
+								<text>{{ sample.moving }}</text>
+								<text>{{ sample.spo2.toFixed(1) }}</text>
+								<text>{{ sample.hr.toFixed(1) }}</text>
+							</view>
+						</view>
+					</view>
+				</view>
+			</view>
+			<view v-if="sleepReadMode === 'manual'" class="manual-read-panel">
 			<view class="three-fields">
 				<view class="field compact">
 					<text>Record</text>
@@ -117,19 +150,20 @@
 			<text class="param-help">Record 是记录编号；Start 是从第几秒样本开始读，第一次填 0；Count 是本次读取多少条样本，建议 32。</text>
 			<text class="param-help" v-if="waitingSleepSegment">已发送读取请求，正在等待设备通过 notify 返回数据段。</text>
 			<view class="samples" v-if="latestSamples.length">
-				<text class="sample-count">本段共解析 {{ latestSamples.length }} 条样本，当前显示前 {{ Math.min(latestSamples.length, 12) }} 条</text>
+				<text class="sample-count">本段共展示 {{ latestSamples.length }} 条样本。</text>
 				<view class="sample-row head">
 					<text>#</text>
 					<text>体动</text>
 					<text>血氧</text>
 					<text>心率</text>
 				</view>
-				<view class="sample-row" v-for="sample in latestSamples.slice(0, 12)" :key="sample.index">
-					<text>{{ sample.index }}</text>
+				<view class="sample-row" :class="{ odd: index % 2 === 1 }" v-for="(sample, index) in latestSamples" :key="sample.index">
+					<text>{{ sample.absoluteIndex ?? sample.index }}</text>
 					<text>{{ sample.moving }}</text>
 					<text>{{ sample.spo2.toFixed(1) }}</text>
 					<text>{{ sample.hr.toFixed(1) }}</text>
 				</view>
+			</view>
 			</view>
 		</view>
 
@@ -200,6 +234,17 @@ const getCount = ref(32)
 const connected = ref(false)
 const waitingSleepSegment = ref(false)
 const manualDisconnecting = ref(false)
+const sleepReadMode = ref('auto')
+const autoReadingSleep = ref(false)
+const autoReadProgress = ref({
+	recordIndex: '-',
+	startIndex: 0,
+	finishedRecords: 0,
+	totalRecords: 0
+})
+const sleepSamples = ref([])
+const sleepDateGroups = ref([])
+const autoReadStartedForList = ref(false)
 
 const logScrollTop = computed(() => logs.value.length * 120)
 
@@ -229,9 +274,13 @@ onMounted(() => {
 		latestReadable.value = frame.readable
 		if (frame.commandCode === 0x06) {
 			recordItems.value = frame.records || []
+			autoReadStartedForList.value = false
+			if (sleepReadMode.value === 'auto' && recordItems.value.length) {
+				autoStartSleepRead()
+			}
 		}
 		if (frame.commandCode === 0x17 || frame.commandCode === 0x07) {
-			latestSamples.value = frame.samples
+			latestSamples.value = normalizeIncomingSleepSamples(frame.samples)
 			waitingSleepSegment.value = false
 		}
 	})
@@ -299,6 +348,16 @@ function resetConnectionState(reason = '设备连接已重置') {
 	latestSamples.value = []
 	recordItems.value = []
 	waitingSleepSegment.value = false
+	autoReadingSleep.value = false
+	autoReadStartedForList.value = false
+	sleepSamples.value = []
+	sleepDateGroups.value = []
+	autoReadProgress.value = {
+		recordIndex: '-',
+		startIndex: 0,
+		finishedRecords: 0,
+		totalRecords: 0
+	}
 	recordIndex.value = 0
 	startIndex.value = 0
 	getCount.value = 32
@@ -365,6 +424,157 @@ function nextSegment() {
 	startIndex.value = (Number(startIndex.value) || 0) + count
 	latestSamples.value = []
 	waitingSleepSegment.value = false
+}
+
+function getRecordByIndex(index) {
+	const target = Number(index) || 0
+	return recordItems.value.find(item => item.record === target)
+}
+
+function normalizeRecordSamples(record, start, samples) {
+	const sampleCount = Number(record?.sampleCount) || 0
+	return (samples || [])
+		.map(sample => ({
+			...sample,
+			absoluteIndex: start + sample.index
+		}))
+		.filter(sample => sample.absoluteIndex < sampleCount)
+}
+
+function normalizeIncomingSleepSamples(samples) {
+	const request = d1Ble.lastSleepSegmentRequest || {}
+	const record = getRecordByIndex(request.recordIndex ?? recordIndex.value)
+	const start = Number(request.startIndex ?? startIndex.value) || 0
+	return record
+		? normalizeRecordSamples(record, start, samples)
+		: (samples || [])
+}
+
+function formatDate(date) {
+	const year = date.getFullYear()
+	const month = String(date.getMonth() + 1).padStart(2, '0')
+	const day = String(date.getDate()).padStart(2, '0')
+	return `${year}-${month}-${day}`
+}
+
+function formatTime(date) {
+	return [
+		String(date.getHours()).padStart(2, '0'),
+		String(date.getMinutes()).padStart(2, '0'),
+		String(date.getSeconds()).padStart(2, '0')
+	].join(':')
+}
+
+function enrichRecordSamples(record, samples) {
+	const startTimestamp = Number(record?.timestamp) || 0
+	return samples.map(sample => {
+		const timestamp = startTimestamp + sample.absoluteIndex
+		const date = new Date(timestamp * 1000)
+		return {
+			...sample,
+			key: `${record.record}-${sample.absoluteIndex}`,
+			record: record.record,
+			timestamp,
+			dateText: formatDate(date),
+			hourText: String(date.getHours()).padStart(2, '0'),
+			timeText: formatTime(date)
+		}
+	})
+}
+
+function rebuildSleepDateGroups() {
+	const dateMap = new Map()
+	sleepSamples.value.forEach(sample => {
+		if (!dateMap.has(sample.dateText)) {
+			dateMap.set(sample.dateText, new Map())
+		}
+		const hourMap = dateMap.get(sample.dateText)
+		if (!hourMap.has(sample.hourText)) {
+			hourMap.set(sample.hourText, [])
+		}
+		hourMap.get(sample.hourText).push(sample)
+	})
+	sleepDateGroups.value = Array.from(dateMap.entries())
+		.sort((a, b) => b[0].localeCompare(a[0]))
+		.map(([date, hourMap]) => ({
+			date,
+			hours: Array.from(hourMap.entries())
+				.sort((a, b) => Number(b[0]) - Number(a[0]))
+				.map(([hour, samples]) => ({
+					hour,
+					samples: samples.sort((a, b) => a.timestamp - b.timestamp)
+				}))
+		}))
+}
+
+async function autoReadAllSleepRecords() {
+	if (!recordItems.value.length) {
+		throw new Error('请先获取睡眠记录列表')
+	}
+	autoReadingSleep.value = true
+	sleepSamples.value = []
+	sleepDateGroups.value = []
+	autoReadProgress.value = {
+		recordIndex: '-',
+		startIndex: 0,
+		finishedRecords: 0,
+		totalRecords: recordItems.value.length
+	}
+	try {
+		const records = [...recordItems.value].sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
+		for (let recordCursor = 0; recordCursor < records.length; recordCursor += 1) {
+			const record = records[recordCursor]
+			const sampleCount = Number(record.sampleCount) || 0
+			for (let start = 0; start < sampleCount; start += 32) {
+				const count = Math.min(32, sampleCount - start)
+				autoReadProgress.value = {
+					recordIndex: record.record,
+					startIndex: start,
+					finishedRecords: recordCursor,
+					totalRecords: records.length
+				}
+				const result = await d1Ble.requestSleepSegmentAndWait({
+					recordIndex: record.record,
+					startIndex: start,
+					count
+				})
+				const validSamples = normalizeRecordSamples(record, start, result.frame.samples)
+				sleepSamples.value.push(...enrichRecordSamples(record, validSamples))
+				rebuildSleepDateGroups()
+			}
+			autoReadProgress.value = {
+				...autoReadProgress.value,
+				finishedRecords: recordCursor + 1
+			}
+		}
+		return {
+			records: records.length,
+			samples: sleepSamples.value.length,
+			groups: sleepDateGroups.value
+		}
+	} finally {
+		autoReadingSleep.value = false
+	}
+}
+
+async function autoStartSleepRead() {
+	if (autoReadingSleep.value || autoReadStartedForList.value) return
+	autoReadStartedForList.value = true
+	try {
+		logs.value.push({ time: new Date().toLocaleTimeString(), message: '开始：自动读取全部睡眠记录' })
+		const result = await autoReadAllSleepRecords()
+		logs.value.push({
+			time: new Date().toLocaleTimeString(),
+			message: '完成：自动读取全部睡眠记录',
+			detail: stringifyDetail(result)
+		})
+	} catch (error) {
+		logs.value.push({
+			time: new Date().toLocaleTimeString(),
+			message: '失败：自动读取全部睡眠记录',
+			detail: error.errMsg || error.message || String(error)
+		})
+	}
 }
 
 async function closeAdapter() {
@@ -467,13 +677,17 @@ async function clearRecords() {
 async function requestSleepSegment() {
 	waitingSleepSegment.value = true
 	latestSamples.value = []
+	const start = Number(startIndex.value) || 0
+	const record = getRecordByIndex(recordIndex.value)
 	const result = await d1Ble.requestSleepSegmentAndWait({
 		recordIndex: recordIndex.value,
-		startIndex: startIndex.value,
+		startIndex: start,
 		count: getCount.value
 	})
 	waitingSleepSegment.value = false
-	latestSamples.value = result.frame.samples || []
+	latestSamples.value = record
+		? normalizeRecordSamples(record, start, result.frame.samples)
+		: (result.frame.samples || [])
 	latestReadable.value = result.frame.readable
 	return result.tx
 }
@@ -561,6 +775,64 @@ page {
 .button-grid button {
 	width: calc(50% - 8rpx);
 	margin: 0;
+}
+
+.tabs {
+	display: flex;
+	gap: 12rpx;
+	margin-bottom: 16rpx;
+}
+
+.tab {
+	padding: 10rpx 20rpx;
+	border: 1rpx solid #d8dee8;
+	border-radius: 8rpx;
+	background: #f8fafc;
+	font-size: 24rpx;
+	color: #4b5565;
+}
+
+.tab.active {
+	border-color: #2277cc;
+	background: #eef6ff;
+	color: #1f4f82;
+	font-weight: 700;
+}
+
+.auto-read-panel,
+.manual-read-panel {
+	margin-top: 8rpx;
+}
+
+.sleep-tree {
+	margin-top: 16rpx;
+}
+
+.date-group {
+	margin-top: 16rpx;
+	padding: 16rpx;
+	border: 1rpx solid #d8dee8;
+	border-radius: 8rpx;
+	background: #ffffff;
+}
+
+.date-title {
+	display: block;
+	font-size: 28rpx;
+	font-weight: 700;
+	color: #1f2933;
+}
+
+.hour-group {
+	margin-top: 14rpx;
+}
+
+.hour-title {
+	display: block;
+	margin-bottom: 8rpx;
+	font-size: 24rpx;
+	font-weight: 700;
+	color: #4b5565;
 }
 
 .flow-list {
@@ -782,6 +1054,15 @@ page {
 	padding: 12rpx 16rpx;
 	border-bottom: 1rpx solid #edf1f5;
 	font-size: 24rpx;
+}
+
+.sample-row.auto-row,
+.hour-group .sample-row.head {
+	grid-template-columns: 1fr 1.4fr 1fr 1fr 1fr;
+}
+
+.sample-row.odd {
+	background: #f7f9fc;
 }
 
 .sample-row.head {
